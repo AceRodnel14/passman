@@ -4,7 +4,7 @@
 
 A small self-hosted password manager, replacing Nextcloud Passwords. Go backend, Svelte frontend, PostgreSQL storage, one container.
 
-Highlights: nested folders, click-to-copy (single click copies the password, double click copies the username), a passphrase generator, password health shields, custom fields, and JSON backup/restore (optionally inside a password-protected zip).
+Highlights: nested folders, click-to-copy (single click copies the password, double click copies the username), a passphrase generator, password health shields, custom fields, JSON backup/restore (optionally inside a password-protected zip), and installing it as an app on desktop and mobile.
 
 passman never contacts the internet at runtime. Fonts, icons, the generator word list and the weak-password list are all built in. Only `docker build` downloads dependencies.
 
@@ -93,6 +93,19 @@ Vault exports (JSON or encrypted zip) are described under [Backups](#backups).
 Whoever opens a fresh instance first becomes admin, so complete setup right after deploying.
 
 Anyone can then create an account from the **Register** tab on the login page.
+
+## Install as an app
+
+passman can be installed as an app (a PWA): it opens in its own window and gets a Start menu, dock or home-screen icon.
+It still runs from your server, so the server has to be reachable, and the page must be served over HTTPS (for example
+behind a reverse proxy); browsers don't offer the install on plain `http://<host>:8080`.
+
+- **Chrome / Edge** (Windows, macOS, Linux, Android): the install icon in the address bar, or the menu's **Install passman**.
+- **Safari**: **File > Add to Dock** on macOS; **Share > Add to Home Screen** on iOS. The iOS home-screen app doesn't share
+  Safari's login, so log in once more there.
+- **Firefox** desktop has no app install; use it in a normal tab.
+
+Nothing is cached for offline use: when the server is down, the app shows the browser's offline page.
 
 ## Resetting a forgotten password
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0
+
+- passman can be installed as an app (web app manifest and icons): install it from Chrome or Edge, or with Safari's
+  Add to Dock / Add to Home Screen, and it opens in its own window. Needs HTTPS. Firefox desktop has no app install.
+- No service worker: nothing is cached for offline use.
+
 ## 1.0.0
 
 First major release: a lot changed at once, some of it breaking for existing setups.

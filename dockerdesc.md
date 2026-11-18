@@ -5,7 +5,7 @@
 A small self-hosted password manager: Go backend, Svelte UI, PostgreSQL storage, one container.
 Nested folders, click-to-copy, a passphrase generator, password health checks, custom fields,
 per-user encryption with a master key for resets, and JSON / encrypted-zip backup and restore.
-It never contacts the internet at runtime.
+Installable as an app (PWA) when served over HTTPS. It never contacts the internet at runtime.
 
 ## Quick start
 ```yaml
