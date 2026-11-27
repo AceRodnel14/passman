@@ -1,5 +1,5 @@
 <script>
-  import { Eye, EyeOff, User, KeyRound, Globe, Folder, StickyNote, Lock, Type, Clock, FolderInput } from '@lucide/svelte';
+  import { Eye, EyeOff, User, KeyRound, Globe, Folder, StickyNote, Lock, Type, Clock, FolderInput, Users, Share2 } from '@lucide/svelte';
   import Modal from './Modal.svelte';
   import Shield from './Shield.svelte';
   import PasswordIcon from './PasswordIcon.svelte';
@@ -7,7 +7,7 @@
   import { relativeTime, healthText } from '../lib/util.js';
   import { clock } from '../lib/clock.svelte.js';
 
-  let { record, onclose, onmove } = $props();
+  let { record, onclose, onmove, onshare } = $props();
   let revealed = $state(new Set());
 
   function toggle(key) {
@@ -32,12 +32,20 @@
 
 <Modal title={record.label} {onclose} size="lg">
   {#snippet actions()}
+    {#if onshare && !record.readOnly}
+      <button type="button" class="hbtn" onclick={onshare} aria-label="Share" title="Share password"><Share2 size={17} /></button>
+    {/if}
     {#if onmove}
       <button type="button" class="hbtn" onclick={onmove} aria-label="Move" title="Move to another folder"><FolderInput size={17} /></button>
     {/if}
   {/snippet}
   <div class="meta">
     <PasswordIcon label={record.label} icon={record.icon} size={40} />
+    {#if record.readOnly && record.sharedBy}
+      <span class="pill shared"><Users size={15} /> Shared by {record.sharedBy} · Read-only</span>
+    {:else if record.sharedWith?.length}
+      <span class="pill shared"><Users size={15} /> Shared with {record.sharedWith.join(', ')}</span>
+    {/if}
     <span class="pill"><Shield health={record.health} size={16} /> {healthText[record.health]}</span>
     <span class="pill"><Clock size={15} /> Modified {relativeTime(record.updated, clock.now)}</span>
   </div>
@@ -92,6 +100,7 @@
     background: var(--surface-2); border: 1px solid var(--border);
     font-size: 12.5px; color: var(--muted);
   }
+  .pill.shared { background: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: 500; }
   .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 12px 24px; margin: 0; }
   .item { min-width: 0; }
   dt, .dt { display: flex; align-items: center; gap: 6px; font-size: 12.5px; font-weight: 600; color: var(--muted); margin-bottom: 4px; }

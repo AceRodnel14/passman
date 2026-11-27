@@ -122,6 +122,9 @@
   }
 
   const logText = $derived(result ? (result.log.length ? result.log.join('\n') : 'Nothing was skipped or overwritten.') : '');
+  const reshareEntries = $derived(
+    result?.reshare ? Object.entries(result.reshare).sort(([a], [b]) => a.localeCompare(b)) : [],
+  );
 </script>
 
 <svelte:window ondragover={windowDrag} ondrop={windowDrop} />
@@ -208,6 +211,17 @@
               <span><b>{result.skipped}</b> skipped</span>
               <span class="muted">{result.folders} folders added/updated</span>
             </p>
+            {#if reshareEntries.length > 0}
+              <div class="callout info">
+                <TriangleAlert size={18} />
+                <div class="reshare">
+                  <b>Shared passwords were not restored as copies.</b>
+                  {#each reshareEntries as [owner, items] (owner)}
+                    <span>Ask <b>{owner}</b> to reshare: {items.join(', ')}</span>
+                  {/each}
+                </div>
+              </div>
+            {/if}
             <label class="field">
               <span class="field-label">Import log</span>
               <textarea class="input log" readonly rows="6">{logText}</textarea>
@@ -245,6 +259,7 @@
   .drop span { overflow-wrap: anywhere; }
   fieldset { border: 0; padding: 0; margin: 0; display: grid; gap: 8px; }
   .result { display: grid; gap: 12px; padding-top: 4px; border-top: 1px solid var(--border); }
+  .reshare { display: grid; gap: 4px; }
   .totals { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 12px 0 0; }
   .muted { color: var(--muted); }
   .log { font-family: var(--mono); font-size: 12.5px; }

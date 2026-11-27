@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.0
+
+- Read-only password sharing between passman users:
+  - Owners can share any password with another user (confirmed with the owner's login password) and revoke access with one click.
+  - Shared passwords use a per-item key wrapped to each recipient's X25519 sharing keypair (provisioned at signup, or on next login for existing accounts). Updates by the owner immediately appear for recipients; revoking access rotates the item key.
+  - Recipients get a read-only link placed in a `"Shared with me"` folder (created automatically if missing) and can move it to any of their folders (with login password confirmation), favourite it, or remove the link from their own vault. Deleting the password as the owner removes it for all recipients.
+  - Browser extension autofill (`/api/sites`, `/api/fill/{id}`) includes shared passwords with no extension changes required.
+  - Backups and exports (`/api/backup`, `/api/export`, `/api/backup-all`) include shared passwords with their latest values as standard v3 entries plus an optional `"shared"` metadata field ignored by external tools. Restoring a recipient's backup preserves active links and lists any missing shares with a prompt to ask the original owner to reshare them.
+
 ## 1.1.0
 
 - passman can be installed as an app (web app manifest and icons): install it from Chrome or Edge, or with Safari's

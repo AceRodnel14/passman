@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/rand"
 	"errors"
 	"fmt"
 
@@ -72,6 +73,27 @@ CREATE INDEX IF NOT EXISTS passwords_fingerprint_idx ON passwords (user_id, fing
 ALTER TABLE users ADD COLUMN IF NOT EXISTS theme_mode TEXT NOT NULL DEFAULT 'light';
 ALTER TABLE users ALTER COLUMN theme_mode SET DEFAULT 'light';
 ALTER TABLE users ADD COLUMN IF NOT EXISTS theme_hue SMALLINT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS share_pub BYTEA;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS share_priv BYTEA;
+ALTER TABLE passwords ADD COLUMN IF NOT EXISTS wrapped_key BYTEA;
+
+CREATE TABLE IF NOT EXISTS password_shares (
+    id           UUID NOT NULL,
+    owner_id     BIGINT NOT NULL,
+    password_id  UUID NOT NULL,
+    recipient_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    folder_id    UUID,
+    placed       BOOLEAN NOT NULL DEFAULT false,
+    favorite     BOOLEAN NOT NULL DEFAULT false,
+    wrapped_key  BYTEA NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (recipient_id, id),
+    UNIQUE (owner_id, password_id, recipient_id),
+    FOREIGN KEY (owner_id, password_id) REFERENCES passwords (user_id, id) ON DELETE CASCADE,
+    FOREIGN KEY (recipient_id, folder_id) REFERENCES folders (user_id, id)
+);
+CREATE INDEX IF NOT EXISTS password_shares_owner_pw_idx ON password_shares (owner_id, password_id);
 `
 
 var ErrNotFound = errors.New("not found")
@@ -151,10 +173,44 @@ type User struct {
 	KEKSalt    []byte
 	WrappedDEK []byte
 	EscrowDEK  []byte
+	SharePub   []byte
+	SharePriv  []byte
 	Theme      Theme
 }
 
-func dekAAD(username string) []byte { return []byte("dek:" + normUsername(username)) }
+func dekAAD(username string) []byte       { return []byte("dek:" + normUsername(username)) }
+func sharePrivAAD(username string) []byte { return []byte("share_priv:" + normUsername(username)) }
+
+func generateShareKeypair(username string, dek []byte) (pub, sealedPriv []byte, err error) {
+	priv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	return priv.PublicKey().Bytes(), seal(dek, priv.Bytes(), sharePrivAAD(username)), nil
+}
+
+// ensureShareKeypair lazily provisions a user's X25519 sharing keypair once
+// their DEK is available (used for accounts created before sharing existed).
+func ensureShareKeypair(ctx context.Context, q querier, u *User, dek []byte) error {
+	if len(u.SharePub) > 0 && len(u.SharePriv) > 0 {
+		return nil
+	}
+	pub, sealedPriv, err := generateShareKeypair(u.Username, dek)
+	if err != nil {
+		return err
+	}
+	tag, err := q.Exec(ctx,
+		`UPDATE users SET share_pub = $2, share_priv = $3 WHERE id = $1 AND share_pub IS NULL`,
+		u.ID, pub, sealedPriv)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() > 0 {
+		u.SharePub, u.SharePriv = pub, sealedPriv
+		return nil
+	}
+	return q.QueryRow(ctx, `SELECT share_pub, share_priv FROM users WHERE id = $1`, u.ID).Scan(&u.SharePub, &u.SharePriv)
+}
 
 // createUser builds the key material for a fresh account and inserts it.
 func createUser(ctx context.Context, q querier, pub *ecdh.PublicKey, username, password string, isAdmin bool) (*User, []byte, error) {
@@ -166,10 +222,14 @@ func createUser(ctx context.Context, q querier, pub *ecdh.PublicKey, username, p
 		return nil, nil, err
 	}
 	u.EscrowDEK = escrow
+	u.SharePub, u.SharePriv, err = generateShareKeypair(username, dek)
+	if err != nil {
+		return nil, nil, err
+	}
 	err = q.QueryRow(ctx,
-		`INSERT INTO users (username, is_admin, auth_salt, auth_hash, kek_salt, wrapped_dek, escrow_dek)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-		u.Username, u.IsAdmin, u.AuthSalt, u.AuthHash, u.KEKSalt, u.WrappedDEK, u.EscrowDEK,
+		`INSERT INTO users (username, is_admin, auth_salt, auth_hash, kek_salt, wrapped_dek, escrow_dek, share_pub, share_priv)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+		u.Username, u.IsAdmin, u.AuthSalt, u.AuthHash, u.KEKSalt, u.WrappedDEK, u.EscrowDEK, u.SharePub, u.SharePriv,
 	).Scan(&u.ID)
 	return u, dek, err
 }
@@ -190,11 +250,11 @@ func savePassword(ctx context.Context, q querier, u *User) error {
 	return err
 }
 
-const userCols = `id, username, is_admin, auth_salt, auth_hash, kek_salt, wrapped_dek, escrow_dek, theme_mode, theme_hue`
+const userCols = `id, username, is_admin, auth_salt, auth_hash, kek_salt, wrapped_dek, escrow_dek, share_pub, share_priv, theme_mode, theme_hue`
 
 func scanUser(row pgx.Row) (*User, error) {
 	var u User
-	err := row.Scan(&u.ID, &u.Username, &u.IsAdmin, &u.AuthSalt, &u.AuthHash, &u.KEKSalt, &u.WrappedDEK, &u.EscrowDEK, &u.Theme.Mode, &u.Theme.Hue)
+	err := row.Scan(&u.ID, &u.Username, &u.IsAdmin, &u.AuthSalt, &u.AuthHash, &u.KEKSalt, &u.WrappedDEK, &u.EscrowDEK, &u.SharePub, &u.SharePriv, &u.Theme.Mode, &u.Theme.Hue)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}

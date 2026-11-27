@@ -391,6 +391,10 @@ func (a *App) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.limiter.reset(key)
+	if err := ensureShareKeypair(r.Context(), a.db(), u, dek); err != nil {
+		serverError(w, err)
+		return
+	}
 	if err := a.createSession(r.Context(), w, u.ID, dek); err != nil {
 		serverError(w, err)
 		return

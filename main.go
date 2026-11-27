@@ -21,7 +21,7 @@ import (
 
 // version is the release; override at build time with
 // -ldflags "-X main.version=1.2.3".
-var version = "1.1.0"
+var version = "1.2.0"
 
 type Config struct {
 	DatabaseURL   string

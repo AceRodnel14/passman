@@ -1,11 +1,12 @@
 <script>
-  import { Star, Folder, ChevronRight, FolderPlus, KeyRound, Info, Pencil, CopyPlus, FolderInput, Trash2, FolderOpen, MousePointerClick, Plus } from '@lucide/svelte';
+  import { Star, Folder, ChevronRight, FolderPlus, KeyRound, Info, Pencil, CopyPlus, FolderInput, Trash2, FolderOpen, MousePointerClick, Plus, Share2, Users } from '@lucide/svelte';
   import Layout from '../components/Layout.svelte';
   import Menu from '../components/Menu.svelte';
   import Shield from '../components/Shield.svelte';
   import PasswordIcon from '../components/PasswordIcon.svelte';
   import PasswordForm from '../components/PasswordForm.svelte';
   import MoveDialog from '../components/MoveDialog.svelte';
+  import ShareDialog from '../components/ShareDialog.svelte';
   import Details from '../components/Details.svelte';
   import NameDialog from '../components/NameDialog.svelte';
   import ConfirmDialog from '../components/ConfirmDialog.svelte';
@@ -104,10 +105,18 @@
   }
 
   function passwordMenu(row) {
+    if (row.readOnly) {
+      return [
+        { label: 'Details', icon: Info, onclick: () => openRecord(row, 'details') },
+        { label: 'Move', icon: FolderInput, onclick: () => (modal = { kind: 'move', record: row }) },
+        { label: 'Remove', icon: Trash2, danger: true, onclick: () => (modal = { kind: 'deletePassword', row }) },
+      ];
+    }
     return [
       { label: 'Details', icon: Info, onclick: () => openRecord(row, 'details') },
       { label: 'Edit', icon: Pencil, onclick: () => openRecord(row, 'edit') },
       { label: 'Edit as new', icon: CopyPlus, onclick: () => openRecord(row, 'copy') },
+      { label: 'Share', icon: Share2, onclick: () => (modal = { kind: 'share', record: row }) },
       { label: 'Move', icon: FolderInput, onclick: () => (modal = { kind: 'move', record: row }) },
       { label: 'Delete', icon: Trash2, danger: true, onclick: () => (modal = { kind: 'deletePassword', row }) },
     ];
@@ -150,10 +159,26 @@
   }
 
   async function deletePassword() {
+    const removed = modal.row.readOnly;
     await api('DELETE', `/api/passwords/${modal.row.id}`);
     await refresh();
-    toast('Password deleted');
+    toast(removed ? 'Shared password removed' : 'Password deleted');
     close();
+  }
+
+  function deletePasswordMessage(row) {
+    if (row.readOnly) {
+      return `Remove “${row.label}” from your vault? This only removes your read-only link; ${row.sharedBy} keeps the original password.`;
+    }
+    if (row.sharedWith?.length) {
+      return `Delete “${row.label}”? It is shared with ${plural(row.sharedWith.length, 'user', 'users')} (${row.sharedWith.join(', ')}) and will also be removed from their vaults. This can't be undone.`;
+    }
+    return `Delete “${row.label}”? This can't be undone.`;
+  }
+
+  function updateShares(id, sharedWith) {
+    const row = vault.passwords.find((p) => p.id === id);
+    if (row) row.sharedWith = sharedWith.length ? sharedWith : undefined;
   }
 
   async function saved() {
@@ -229,7 +254,14 @@
               onclick={() => rowClick(p)}
               ondblclick={() => rowDblClick(p)}
               onkeydown={(e) => rowKey(e, p)}
-            >{p.label}</button>
+            >
+              <span class="label-text">{p.label}</span>
+              {#if p.readOnly && p.sharedBy}
+                <span class="share-tag" title={`Shared by ${p.sharedBy} (read-only)`}><Users size={12} /> {p.sharedBy}</span>
+              {:else if p.sharedWith?.length}
+                <span class="share-tag" title={`Shared with ${p.sharedWith.join(', ')}`}><Users size={12} /> {p.sharedWith.length}</span>
+              {/if}
+            </button>
             <Shield health={p.health} />
             <Menu items={passwordMenu(p)} label="Password actions" />
             <span class="mod">{relativeTime(p.updated, clock.now)}</span>
@@ -244,9 +276,16 @@
 {#if modal?.kind === 'form'}
   <PasswordForm mode={modal.mode} record={modal.record} folder={folderId} onclose={close} onsaved={saved} />
 {:else if modal?.kind === 'details'}
-  <Details record={modal.record} onclose={close} onmove={() => (modal = { kind: 'move', record: modal.record })} />
+  <Details
+    record={modal.record}
+    onclose={close}
+    onmove={() => (modal = { kind: 'move', record: modal.record })}
+    onshare={modal.record.readOnly ? null : () => (modal = { kind: 'share', record: modal.record })}
+  />
 {:else if modal?.kind === 'move'}
   <MoveDialog record={modal.record} onclose={close} />
+{:else if modal?.kind === 'share'}
+  <ShareDialog record={modal.record} onclose={close} onupdated={(list) => updateShares(modal.record.id, list)} />
 {:else if modal?.kind === 'newFolder'}
   <NameDialog title="New folder" label="Folder name" confirmLabel="Create" onsubmit={createFolder} onclose={close} />
 {:else if modal?.kind === 'renameFolder'}
@@ -254,7 +293,13 @@
 {:else if modal?.kind === 'deleteFolder'}
   <ConfirmDialog title="Delete folder" message={`Delete the folder “${modal.folder.label}”? Only empty folders can be deleted.`} onconfirm={deleteFolder} onclose={close} />
 {:else if modal?.kind === 'deletePassword'}
-  <ConfirmDialog title="Delete password" message={`Delete “${modal.row.label}”? This can't be undone.`} onconfirm={deletePassword} onclose={close} />
+  <ConfirmDialog
+    title={modal.row.readOnly ? 'Remove shared password' : 'Delete password'}
+    message={deletePasswordMessage(modal.row)}
+    confirmLabel={modal.row.readOnly ? 'Remove' : 'Delete'}
+    onconfirm={deletePassword}
+    onclose={close}
+  />
 {/if}
 
 <style>
@@ -302,10 +347,18 @@
   .folder-tile :global(svg) { fill: color-mix(in srgb, currentColor 25%, transparent); }
 
   .name-btn {
+    display: flex; align-items: center; gap: 8px;
     height: 100%; min-width: 0; padding: 0 8px;
     border: 0; background: transparent; color: var(--text);
     font: inherit; font-weight: 500; text-align: left; cursor: pointer;
-    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    overflow: hidden;
+  }
+  .label-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .share-tag {
+    display: inline-flex; align-items: center; gap: 4px; flex: none;
+    padding: 2px 7px; border-radius: 999px;
+    background: var(--accent-soft); color: var(--accent);
+    font-size: 11.5px; font-weight: 500; line-height: 1.4;
   }
   /* Clipboard cursor: dark outline over a white halo so it shows on light and dark rows. */
   .copy-target {

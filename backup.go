@@ -26,6 +26,11 @@ type backupFile struct {
 	Tags      []any            `json:"tags"`
 }
 
+type backupShare struct {
+	Owner    string `json:"owner"`
+	SourceID string `json:"sourceId"`
+}
+
 type backupPassword struct {
 	ID           string        `json:"id"`
 	Revision     string        `json:"revision"`
@@ -39,7 +44,8 @@ type backupPassword struct {
 	Edited       int64         `json:"edited"`
 	Favorite     bool          `json:"favorite"`
 	Tags         []any         `json:"tags"`
-	Icon         *Icon         `json:"icon,omitempty"` // passman extension; absent in Nextcloud exports
+	Icon         *Icon         `json:"icon,omitempty"`   // passman extension; absent in Nextcloud exports
+	Shared       *backupShare  `json:"shared,omitempty"` // passman extension; absent in Nextcloud exports
 }
 
 type backupFolder struct {
@@ -121,18 +127,18 @@ func (a *App) buildBackup(ctx context.Context, v vault) ([]byte, error) {
 	}
 
 	rows, err = a.db().Query(ctx,
-		`SELECT id::text, revision::text, coalesce(folder_id::text, ''), data, favorite, updated_at FROM passwords WHERE user_id = $1 ORDER BY created_at`, v.userID)
+		`SELECT id::text, revision::text, coalesce(folder_id::text, ''), data, wrapped_key, favorite, updated_at FROM passwords WHERE user_id = $1 ORDER BY created_at`, v.userID)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var p backupPassword
-		var data []byte
+		var data, wrappedKey []byte
 		var updated time.Time
-		if err := rows.Scan(&p.ID, &p.Revision, &p.Folder, &data, &p.Favorite, &updated); err != nil {
+		if err := rows.Scan(&p.ID, &p.Revision, &p.Folder, &data, &wrappedKey, &p.Favorite, &updated); err != nil {
 			return nil, err
 		}
-		rec, err := v.openRecord(p.ID, data)
+		rec, _, err := v.openPasswordData(p.ID, data, wrappedKey)
 		if err != nil {
 			return nil, err
 		}
@@ -146,6 +152,34 @@ func (a *App) buildBackup(ctx context.Context, v vault) ([]byte, error) {
 	}
 	if rows.Err() != nil {
 		return nil, rows.Err()
+	}
+
+	sharedEntries, err := v.listSharedPasswords(ctx, a.db(), true)
+	if err != nil {
+		return nil, err
+	}
+	for _, se := range sharedEntries {
+		rec := se.Record
+		cf := rec.CustomFields
+		if cf == nil {
+			cf = []CustomField{}
+		}
+		out.Passwords = append(out.Passwords, backupPassword{
+			ID:           se.LinkID,
+			Revision:     se.Revision,
+			Label:        rec.Label,
+			Username:     rec.Username,
+			Password:     rec.Password,
+			Notes:        rec.Notes,
+			URL:          rec.URL,
+			CustomFields: cf,
+			Folder:       rootIfEmpty(se.Folder),
+			Edited:       se.Updated.Unix(),
+			Favorite:     se.Favorite,
+			Tags:         []any{},
+			Icon:         rec.Icon,
+			Shared:       &backupShare{Owner: se.Owner, SourceID: se.SourceID},
+		})
 	}
 
 	return json.MarshalIndent(out, "", "  ")
@@ -181,11 +215,12 @@ func zipBackups(password string, files map[string][]byte) ([]byte, error) {
 const maxBackupSize = 32 << 20
 
 type importResult struct {
-	Imported    int      `json:"imported"`
-	Overwritten int      `json:"overwritten"`
-	Skipped     int      `json:"skipped"`
-	Folders     int      `json:"folders"`
-	Log         []string `json:"log"`
+	Imported    int                 `json:"imported"`
+	Overwritten int                 `json:"overwritten"`
+	Skipped     int                 `json:"skipped"`
+	Folders     int                 `json:"folders"`
+	Reshare     map[string][]string `json:"reshare,omitempty"`
+	Log         []string            `json:"log"`
 }
 
 type importError struct {
@@ -453,16 +488,41 @@ func (a *App) importBackup(ctx context.Context, v vault, b *backupFile, overwrit
 	}
 
 	existing := map[string]bool{}
-	rows, err = tx.Query(ctx, `SELECT id::text FROM passwords WHERE user_id = $1`, v.userID)
+	existingWrapped := map[string][]byte{}
+	rows, err = tx.Query(ctx, `SELECT id::text, wrapped_key FROM passwords WHERE user_id = $1`, v.userID)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		var wrappedKey []byte
+		if err := rows.Scan(&id, &wrappedKey); err != nil {
 			return nil, err
 		}
 		existing[id] = true
+		if len(wrappedKey) > 0 {
+			existingWrapped[id] = wrappedKey
+		}
+	}
+	if rows.Err() != nil {
+		return nil, rows.Err()
+	}
+
+	type shareKey struct{ owner, sourceID string }
+	activeShares := map[shareKey]string{} // (lower(owner), lower(sourceID)) -> link id
+	rows, err = tx.Query(ctx,
+		`SELECT ps.id::text, lower(u.username), ps.password_id::text
+		 FROM password_shares ps JOIN users u ON u.id = ps.owner_id
+		 WHERE ps.recipient_id = $1`, v.userID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var linkID, owner, sourceID string
+		if err := rows.Scan(&linkID, &owner, &sourceID); err != nil {
+			return nil, err
+		}
+		activeShares[shareKey{owner: owner, sourceID: strings.ToLower(sourceID)}] = linkID
 	}
 	if rows.Err() != nil {
 		return nil, rows.Err()
@@ -470,6 +530,43 @@ func (a *App) importBackup(ctx context.Context, v vault, b *backupFile, overwrit
 
 	for _, p := range b.Passwords {
 		id := strings.ToLower(p.ID)
+		folder := nullFolder(norm(p.Folder))
+
+		if p.Shared != nil {
+			owner := strings.TrimSpace(p.Shared.Owner)
+			if owner == "" {
+				owner = "the original owner"
+			}
+			label := strings.TrimSpace(p.Label)
+			if label == "" {
+				label = id
+			}
+			linkID, live := activeShares[shareKey{owner: strings.ToLower(owner), sourceID: strings.ToLower(p.Shared.SourceID)}]
+			if live {
+				if !overwrite {
+					logf("Skipped shared password: %q (shared by %s) — already linked", label, owner)
+					res.Skipped++
+					continue
+				}
+				if _, err := tx.Exec(ctx,
+					`UPDATE password_shares SET folder_id = $3::uuid, placed = true, favorite = $4, updated_at = now()
+					 WHERE recipient_id = $1 AND id = $2::uuid`,
+					v.userID, linkID, folder, p.Favorite); err != nil {
+					return nil, err
+				}
+				logf("Updated shared password placement: %q (shared by %s)", label, owner)
+				res.Overwritten++
+				continue
+			}
+			if res.Reshare == nil {
+				res.Reshare = map[string][]string{}
+			}
+			res.Reshare[owner] = append(res.Reshare[owner], label)
+			logf("Skipped shared password: %q (shared by %s) — ask %s to reshare it with you", label, owner, owner)
+			res.Skipped++
+			continue
+		}
+
 		rec := Record{Label: p.Label, Username: p.Username, Password: p.Password, URL: p.URL, Notes: p.Notes, CustomFields: p.CustomFields, Icon: p.Icon}
 		if _, err := normalizeIcon(rec.Icon); err != nil {
 			logf("Icon ignored: %q (id %s) — %s", p.Label, id, strings.TrimSuffix(err.Error(), "."))
@@ -479,8 +576,6 @@ func (a *App) importBackup(ctx context.Context, v vault, b *backupFile, overwrit
 			logf("Error: %q (id %s) — %s", p.Label, id, strings.TrimSuffix(err.Error(), "."))
 			continue
 		}
-		folder := nullFolder(norm(p.Folder))
-		data := v.sealRecord(id, &rec)
 		fp := fingerprint(v.dek, rec.Password)
 		risk := passwordRisk(rec.Password, rec.Username)
 
@@ -490,6 +585,14 @@ func (a *App) importBackup(ctx context.Context, v vault, b *backupFile, overwrit
 				res.Skipped++
 				continue
 			}
+			var itemKey []byte
+			if wk := existingWrapped[id]; len(wk) > 0 {
+				itemKey, err = open(v.dek, wk, ownerKeyAAD(v.userID, id))
+				if err != nil {
+					return nil, err
+				}
+			}
+			data := v.sealPasswordData(id, &rec, itemKey)
 			if _, err := tx.Exec(ctx,
 				`UPDATE passwords SET folder_id = $3::uuid, data = $4, fingerprint = $5, risk = $6, favorite = $7, revision = $8::uuid, updated_at = $9
 				 WHERE user_id = $1 AND id = $2::uuid`,
@@ -500,6 +603,7 @@ func (a *App) importBackup(ctx context.Context, v vault, b *backupFile, overwrit
 			res.Overwritten++
 			continue
 		}
+		data := v.sealPasswordData(id, &rec, nil)
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO passwords (user_id, id, folder_id, data, fingerprint, risk, favorite, revision, created_at, updated_at)
 			 VALUES ($1, $2::uuid, $3::uuid, $4, $5, $6, $7, $8::uuid, $9, $9)`,

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -83,20 +82,6 @@ func (v vault) aad(kind, id string) []byte {
 	return []byte(fmt.Sprintf("%s:%d:%s", kind, v.userID, strings.ToLower(id)))
 }
 
-func (v vault) sealRecord(id string, rec *Record) []byte {
-	b, _ := json.Marshal(rec)
-	return seal(v.dek, b, v.aad("pw", id))
-}
-
-func (v vault) openRecord(id string, data []byte) (*Record, error) {
-	b, err := open(v.dek, data, v.aad("pw", id))
-	if err != nil {
-		return nil, fmt.Errorf("decrypt password %s: %w", id, err)
-	}
-	var rec Record
-	return &rec, json.Unmarshal(b, &rec)
-}
-
 func (v vault) sealLabel(id, label string) []byte {
 	return seal(v.dek, []byte(label), v.aad("folder", id))
 }
@@ -148,6 +133,9 @@ type passwordRow struct {
 	HasUsername bool      `json:"hasUsername"`
 	Icon        *Icon     `json:"icon"`
 	Updated     time.Time `json:"updated"`
+	ReadOnly    bool      `json:"readOnly,omitempty"`
+	SharedBy    string    `json:"sharedBy,omitempty"`
+	SharedWith  []string  `json:"sharedWith,omitempty"`
 }
 
 type passwordDetail struct {
@@ -172,21 +160,26 @@ func healthColor(risk int16, shared int64) string {
 }
 
 const passwordSelect = `
-	SELECT p.id::text, coalesce(p.folder_id::text, ''), p.data, p.risk, p.favorite, p.updated_at,
-	       (SELECT count(*) FROM passwords q WHERE q.user_id = p.user_id AND q.fingerprint = p.fingerprint)
+	SELECT p.id::text, coalesce(p.folder_id::text, ''), p.data, p.wrapped_key, p.risk, p.favorite, p.updated_at,
+	       (SELECT count(*) FROM passwords q WHERE q.user_id = p.user_id AND q.fingerprint = p.fingerprint),
+	       coalesce((SELECT array_agg(u.username ORDER BY lower(u.username))
+	                 FROM password_shares ps JOIN users u ON u.id = ps.recipient_id
+	                 WHERE ps.owner_id = p.user_id AND ps.password_id = p.id), ARRAY[]::text[])
 	FROM passwords p WHERE p.user_id = $1`
 
 func (v vault) scanPassword(row pgx.Row) (*passwordDetail, error) {
 	var (
-		d      passwordDetail
-		data   []byte
-		risk   int16
-		shared int64
+		d          passwordDetail
+		data       []byte
+		wrappedKey []byte
+		risk       int16
+		shared     int64
+		sharedWith []string
 	)
-	if err := row.Scan(&d.ID, &d.Folder, &data, &risk, &d.Favorite, &d.Updated, &shared); err != nil {
+	if err := row.Scan(&d.ID, &d.Folder, &data, &wrappedKey, &risk, &d.Favorite, &d.Updated, &shared, &sharedWith); err != nil {
 		return nil, err
 	}
-	rec, err := v.openRecord(d.ID, data)
+	rec, _, err := v.openPasswordData(d.ID, data, wrappedKey)
 	if err != nil {
 		return nil, err
 	}
@@ -198,6 +191,9 @@ func (v vault) scanPassword(row pgx.Row) (*passwordDetail, error) {
 	d.HasUsername = rec.Username != ""
 	d.Icon = rec.Icon
 	d.Health = healthColor(risk, shared)
+	if len(sharedWith) > 0 {
+		d.SharedWith = sharedWith
+	}
 	return &d, nil
 }
 
@@ -208,6 +204,10 @@ func (v vault) scanPassword(row pgx.Row) (*passwordDetail, error) {
 func (a *App) handleVault(w http.ResponseWriter, r *http.Request, s *Session) {
 	v := s.vault()
 	ctx := r.Context()
+	if err := placePendingShares(ctx, a.db(), v); err != nil {
+		serverError(w, err)
+		return
+	}
 	folders := []folderView{}
 	rows, err := a.db().Query(ctx,
 		`SELECT id::text, coalesce(parent_id::text, ''), label, favorite, updated_at FROM folders WHERE user_id = $1`, v.userID)
@@ -251,6 +251,15 @@ func (a *App) handleVault(w http.ResponseWriter, r *http.Request, s *Session) {
 		serverError(w, err)
 		return
 	}
+
+	sharedEntries, err := v.listSharedPasswords(ctx, a.db(), false)
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	for i := range sharedEntries {
+		passwords = append(passwords, sharedEntries[i].toDetail().passwordRow)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"folders": folders, "passwords": passwords})
 }
 
@@ -263,7 +272,15 @@ func (a *App) handleGetPassword(w http.ResponseWriter, r *http.Request, s *Sessi
 	v := s.vault()
 	d, err := v.scanPassword(a.db().QueryRow(r.Context(), passwordSelect+` AND p.id = $2::uuid`, v.userID, id))
 	if errors.Is(err, pgx.ErrNoRows) {
-		writeError(w, http.StatusNotFound, "Not found.")
+		se, serr := v.getSharedPassword(r.Context(), a.db(), id)
+		if errors.Is(serr, pgx.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "Not found.")
+			return
+		} else if serr != nil {
+			serverError(w, serr)
+			return
+		}
+		writeJSON(w, http.StatusOK, se.toDetail())
 		return
 	} else if err != nil {
 		serverError(w, err)
@@ -293,6 +310,7 @@ func (a *App) handleSavePassword(w http.ResponseWriter, r *http.Request, s *Sess
 	v := s.vault()
 	id := r.PathValue("id")
 	creating := id == ""
+	var itemKey []byte
 	if creating {
 		id = newUUID()
 	} else {
@@ -301,8 +319,18 @@ func (a *App) handleSavePassword(w http.ResponseWriter, r *http.Request, s *Sess
 			return
 		}
 		var current *string
-		err := a.db().QueryRow(ctx, `SELECT folder_id::text FROM passwords WHERE user_id = $1 AND id = $2::uuid`, v.userID, id).Scan(&current)
+		var ownerWrappedKey []byte
+		err := a.db().QueryRow(ctx, `SELECT folder_id::text, wrapped_key FROM passwords WHERE user_id = $1 AND id = $2::uuid`, v.userID, id).Scan(&current, &ownerWrappedKey)
 		if errors.Is(err, pgx.ErrNoRows) {
+			var isShared bool
+			if err := a.db().QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM password_shares WHERE recipient_id = $1 AND id = $2::uuid)`, v.userID, id).Scan(&isShared); err != nil {
+				serverError(w, err)
+				return
+			}
+			if isShared {
+				writeError(w, http.StatusForbidden, "Shared passwords are read-only.")
+				return
+			}
 			writeError(w, http.StatusNotFound, "Not found.")
 			return
 		} else if err != nil {
@@ -313,6 +341,13 @@ func (a *App) handleSavePassword(w http.ResponseWriter, r *http.Request, s *Sess
 		if folderChanged(current, in.Folder) && !a.reauth(w, r, s, in.LoginPassword) {
 			return
 		}
+		if len(ownerWrappedKey) > 0 {
+			itemKey, err = open(v.dek, ownerWrappedKey, ownerKeyAAD(v.userID, id))
+			if err != nil {
+				serverError(w, err)
+				return
+			}
+		}
 	}
 	if ok, err := folderExists(ctx, a.db(), v.userID, in.Folder); err != nil {
 		serverError(w, err)
@@ -321,7 +356,7 @@ func (a *App) handleSavePassword(w http.ResponseWriter, r *http.Request, s *Sess
 		writeError(w, http.StatusBadRequest, "That folder doesn't exist.")
 		return
 	}
-	data := v.sealRecord(id, &in.Record)
+	data := v.sealPasswordData(id, &in.Record, itemKey)
 	fp := fingerprint(v.dek, in.Password)
 	risk := passwordRisk(in.Password, in.Username)
 
@@ -357,9 +392,16 @@ func (a *App) handleDeletePassword(w http.ResponseWriter, r *http.Request, s *Se
 		writeError(w, http.StatusNotFound, "Not found.")
 		return
 	}
-	if _, err := a.db().Exec(r.Context(), `DELETE FROM passwords WHERE user_id = $1 AND id = $2::uuid`, s.UserID, id); err != nil {
+	tag, err := a.db().Exec(r.Context(), `DELETE FROM passwords WHERE user_id = $1 AND id = $2::uuid`, s.UserID, id)
+	if err != nil {
 		serverError(w, err)
 		return
+	}
+	if tag.RowsAffected() == 0 {
+		if _, err := a.db().Exec(r.Context(), `DELETE FROM password_shares WHERE recipient_id = $1 AND id = $2::uuid`, s.UserID, id); err != nil {
+			serverError(w, err)
+			return
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -376,10 +418,18 @@ func (a *App) handleFavorite(table string) authedHandler {
 			return
 		}
 		// table is one of two constants chosen in routes(), never user input.
-		if _, err := a.db().Exec(r.Context(),
-			`UPDATE `+table+` SET favorite = $3 WHERE user_id = $1 AND id = $2::uuid`, s.UserID, id, req.Favorite); err != nil {
+		tag, err := a.db().Exec(r.Context(),
+			`UPDATE `+table+` SET favorite = $3 WHERE user_id = $1 AND id = $2::uuid`, s.UserID, id, req.Favorite)
+		if err != nil {
 			serverError(w, err)
 			return
+		}
+		if table == "passwords" && tag.RowsAffected() == 0 {
+			if _, err := a.db().Exec(r.Context(),
+				`UPDATE password_shares SET favorite = $3 WHERE recipient_id = $1 AND id = $2::uuid`, s.UserID, id, req.Favorite); err != nil {
+				serverError(w, err)
+				return
+			}
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -448,7 +498,8 @@ func (a *App) handleDeleteFolder(w http.ResponseWriter, r *http.Request, s *Sess
 	var children int
 	err := a.db().QueryRow(r.Context(),
 		`SELECT (SELECT count(*) FROM folders WHERE user_id = $1 AND parent_id = $2::uuid)
-		      + (SELECT count(*) FROM passwords WHERE user_id = $1 AND folder_id = $2::uuid)`, s.UserID, id).Scan(&children)
+		      + (SELECT count(*) FROM passwords WHERE user_id = $1 AND folder_id = $2::uuid)
+		      + (SELECT count(*) FROM password_shares WHERE recipient_id = $1 AND folder_id = $2::uuid)`, s.UserID, id).Scan(&children)
 	if err != nil {
 		serverError(w, err)
 		return
@@ -515,8 +566,18 @@ func (a *App) handleMovePassword(w http.ResponseWriter, r *http.Request, s *Sess
 		return
 	}
 	if tag.RowsAffected() == 0 {
-		writeError(w, http.StatusNotFound, "Not found.")
-		return
+		tag, err = a.db().Exec(ctx,
+			`UPDATE password_shares SET folder_id = $3::uuid, placed = true, updated_at = now()
+			 WHERE recipient_id = $1 AND id = $2::uuid`,
+			s.UserID, id, nullFolder(req.Folder))
+		if err != nil {
+			serverError(w, err)
+			return
+		}
+		if tag.RowsAffected() == 0 {
+			writeError(w, http.StatusNotFound, "Not found.")
+			return
+		}
 	}
 	folder := ""
 	if f := nullFolder(req.Folder); f != nil {

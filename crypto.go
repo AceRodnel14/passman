@@ -90,9 +90,8 @@ func newGCM(key []byte) cipher.AEAD {
 	return gcm
 }
 
-// escrowSeal encrypts data to the escrow public key (ephemeral X25519 + AES-GCM),
-// so the server can escrow a new user's DEK without knowing the master key.
-func escrowSeal(pub *ecdh.PublicKey, data, aad []byte) ([]byte, error) {
+// boxSeal encrypts data to an X25519 public key (ephemeral X25519 + HKDF + AES-GCM).
+func boxSeal(pub *ecdh.PublicKey, data, aad []byte, info string) ([]byte, error) {
 	eph, err := ecdh.X25519().GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
@@ -102,13 +101,13 @@ func escrowSeal(pub *ecdh.PublicKey, data, aad []byte) ([]byte, error) {
 		return nil, err
 	}
 	ephPub := eph.PublicKey().Bytes()
-	key := subKey(append(shared, ephPub...), "passman escrow")
+	key := subKey(append(shared, ephPub...), info)
 	return append(ephPub, seal(key, data, aad)...), nil
 }
 
-func escrowOpen(priv *ecdh.PrivateKey, data, aad []byte) ([]byte, error) {
+func boxOpen(priv *ecdh.PrivateKey, data, aad []byte, info string) ([]byte, error) {
 	if len(data) < 32 {
-		return nil, errors.New("escrow data too short")
+		return nil, errors.New("sealed data too short")
 	}
 	ephPub, err := ecdh.X25519().NewPublicKey(data[:32])
 	if err != nil {
@@ -118,8 +117,27 @@ func escrowOpen(priv *ecdh.PrivateKey, data, aad []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	key := subKey(append(shared, data[:32]...), "passman escrow")
+	key := subKey(append(shared, data[:32]...), info)
 	return open(key, data[32:], aad)
+}
+
+// escrowSeal encrypts data to the escrow public key (ephemeral X25519 + AES-GCM),
+// so the server can escrow a new user's DEK without knowing the master key.
+func escrowSeal(pub *ecdh.PublicKey, data, aad []byte) ([]byte, error) {
+	return boxSeal(pub, data, aad, "passman escrow")
+}
+
+func escrowOpen(priv *ecdh.PrivateKey, data, aad []byte) ([]byte, error) {
+	return boxOpen(priv, data, aad, "passman escrow")
+}
+
+// shareSeal encrypts a per-item key to a recipient's X25519 sharing public key.
+func shareSeal(pub *ecdh.PublicKey, data, aad []byte) ([]byte, error) {
+	return boxSeal(pub, data, aad, "passman share")
+}
+
+func shareOpen(priv *ecdh.PrivateKey, data, aad []byte) ([]byte, error) {
+	return boxOpen(priv, data, aad, "passman share")
 }
 
 func fingerprint(dek []byte, password string) []byte {

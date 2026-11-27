@@ -215,6 +215,16 @@ func (a *App) handleSites(w http.ResponseWriter, r *http.Request, s *Session) {
 		serverError(w, err)
 		return
 	}
+	sharedEntries, err := v.listSharedPasswords(r.Context(), a.db(), false)
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	for _, se := range sharedEntries {
+		if p, ok := parsePattern(se.Record.URL); ok {
+			sites = append(sites, siteItem{ID: se.LinkID, Label: se.Record.Label, pattern: p})
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"user":           s.Username,
 		"sessionExpires": s.Expires.UTC().Format(time.RFC3339),
@@ -237,11 +247,23 @@ func (a *App) handleFill(w http.ResponseWriter, r *http.Request, s *Session) {
 	}
 	v := s.vault()
 	d, err := v.scanPassword(a.db().QueryRow(r.Context(), passwordSelect+` AND p.id = $2::uuid`, v.userID, id))
-	if errors.Is(err, pgx.ErrNoRows) || (err == nil && !urlMatches(d.URL, r.URL.Query().Get("url"))) {
-		writeError(w, http.StatusNotFound, "Not found.")
+	if errors.Is(err, pgx.ErrNoRows) {
+		se, serr := v.getSharedPassword(r.Context(), a.db(), id)
+		if errors.Is(serr, pgx.ErrNoRows) || (serr == nil && !urlMatches(se.Record.URL, r.URL.Query().Get("url"))) {
+			writeError(w, http.StatusNotFound, "Not found.")
+			return
+		} else if serr != nil {
+			serverError(w, serr)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"username": se.Record.Username, "password": se.Record.Password})
 		return
 	} else if err != nil {
 		serverError(w, err)
+		return
+	}
+	if !urlMatches(d.URL, r.URL.Query().Get("url")) {
+		writeError(w, http.StatusNotFound, "Not found.")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"username": d.Username, "password": d.Password})
