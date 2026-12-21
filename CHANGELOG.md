@@ -2,6 +2,7 @@
 
 ## 1.2.0
 
+- Merge requests show code checks and container vulnerability reports before changes are merged and publish scan metrics for dashboards.
 - Read-only password sharing between passman users:
   - Owners can share any password with another user (confirmed with the owner's login password) and revoke access with one click.
   - Shared passwords use a per-item key wrapped to each recipient's X25519 sharing keypair (provisioned at signup, or on next login for existing accounts). Updates by the owner immediately appear for recipients; revoking access rotates the item key.
