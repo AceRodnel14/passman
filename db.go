@@ -129,6 +129,30 @@ func setMeta(ctx context.Context, q querier, key string, value []byte) error {
 	return err
 }
 
+const metaAppIcon = "app_icon"
+
+func getAppIcon(ctx context.Context, q querier) (string, error) {
+	raw, err := getMeta(ctx, q, metaAppIcon)
+	if errors.Is(err, ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+func setAppIcon(ctx context.Context, q querier, icon string) error {
+	if icon == "" {
+		_, err := q.Exec(ctx, `DELETE FROM meta WHERE key = $1`, metaAppIcon)
+		return err
+	}
+	_, err := q.Exec(ctx,
+		`INSERT INTO meta (key, value) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`,
+		metaAppIcon, []byte(icon))
+	return err
+}
+
 func isSetUp(ctx context.Context, q querier) (bool, error) {
 	_, err := getMeta(ctx, q, "escrow_pub")
 	if errors.Is(err, ErrNotFound) {

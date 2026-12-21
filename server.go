@@ -126,6 +126,7 @@ func (a *App) routes() http.Handler {
 
 	mux.HandleFunc("GET /api/admin/users", a.admin(a.handleListUsers))
 	mux.HandleFunc("POST /api/admin/users/{id}/password", a.admin(a.handleAdminResetPassword))
+	mux.HandleFunc("PUT /api/admin/icon", a.admin(a.handleSetAppIcon))
 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { writeError(w, http.StatusNotFound, "Not found.") })
 	mux.Handle("/", spaHandler())

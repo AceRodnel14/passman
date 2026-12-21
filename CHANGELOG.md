@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.0 - 2026-12-21
+
+- Administrators can upload a custom SVG icon in Appearance to replace the in-page logo, login logo, and browser tab icon for all users, or reset it back to default (the installed app icon stays unchanged).
+- Theme mode and accent colour remain personal settings per user.
+
 ## 1.2.0
 
 - Merge requests show code checks and container vulnerability reports before changes are merged and publish scan metrics for dashboards.

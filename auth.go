@@ -232,7 +232,16 @@ func (a *App) handleState(w http.ResponseWriter, r *http.Request) {
 		serverError(w, err)
 		return
 	}
-	resp := map[string]any{"setupRequired": !setUp, "version": version}
+	icon, err := getAppIcon(r.Context(), a.db())
+	if err != nil {
+		serverError(w, err)
+		return
+	}
+	var appIcon any
+	if icon != "" {
+		appIcon = icon
+	}
+	resp := map[string]any{"setupRequired": !setUp, "version": version, "appIcon": appIcon}
 	if s, err := a.currentSession(r); err != nil {
 		serverError(w, err)
 		return

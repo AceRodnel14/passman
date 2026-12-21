@@ -1,7 +1,10 @@
 <script>
-  import { Sun, Moon, Monitor, RotateCcw } from '@lucide/svelte';
+  import { Sun, Moon, Monitor, RotateCcw, Upload } from '@lucide/svelte';
   import Modal from './Modal.svelte';
+  import Logo from './Logo.svelte';
+  import { session } from '../lib/session.svelte.js';
   import { theme, setTheme, resetHue, DEFAULT_HUE } from '../lib/theme.svelte.js';
+  import { appIcon, saveAppIcon, sanitizeSvgToDataUrl, MAX_APP_ICON_BYTES } from '../lib/appIcon.svelte.js';
 
   let { onclose } = $props();
   const modes = [
@@ -10,6 +13,43 @@
     ['dark', 'Dark', Moon],
   ];
   const stops = Array.from({ length: 13 }, (_, i) => `hsl(${i * 30} 85% 50%)`).join(', ');
+
+  let fileInput = $state(null);
+  let savingIcon = $state(false);
+  let iconError = $state('');
+
+  async function onIconFile(e) {
+    const input = e.currentTarget;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file) return;
+    iconError = '';
+    savingIcon = true;
+    try {
+      if (file.size > MAX_APP_ICON_BYTES) {
+        throw new Error('SVG must be at most 32 KB.');
+      }
+      const text = await file.text();
+      const dataUrl = sanitizeSvgToDataUrl(text);
+      await saveAppIcon(dataUrl);
+    } catch (err) {
+      iconError = err?.message || 'Could not update app icon.';
+    } finally {
+      savingIcon = false;
+    }
+  }
+
+  async function resetIcon() {
+    iconError = '';
+    savingIcon = true;
+    try {
+      await saveAppIcon(null);
+    } catch (err) {
+      iconError = err?.message || 'Could not reset app icon.';
+    } finally {
+      savingIcon = false;
+    }
+  }
 </script>
 
 <Modal title="Appearance" {onclose} size="sm">
@@ -42,6 +82,34 @@
       />
       <p class="hint">{theme.hue === null ? 'Original blue' : `Custom hue ${theme.hue}°`}</p>
     </div>
+
+    {#if session.user?.isAdmin}
+      <div class="field">
+        <span class="field-label">App icon</span>
+        <div class="icon-row">
+          <div class="icon-preview" aria-hidden="true">
+            <Logo size={32} />
+          </div>
+          <div class="icon-actions">
+            <input
+              bind:this={fileInput}
+              class="sr-only"
+              type="file"
+              accept=".svg,image/svg+xml"
+              onchange={onIconFile}
+            />
+            <button type="button" class="btn small-btn" onclick={() => fileInput?.click()} disabled={savingIcon}>
+              <Upload size={15} /> {appIcon.data ? 'Change SVG…' : 'Choose SVG…'}
+            </button>
+            <button type="button" class="btn small-btn" onclick={resetIcon} disabled={!appIcon.data || savingIcon}>
+              <RotateCcw size={15} /> Reset icon
+            </button>
+          </div>
+        </div>
+        {#if iconError}<p class="error-text">{iconError}</p>{/if}
+        <p class="hint">SVG up to 32 KB. Applies to all users (installed app icon stays unchanged).</p>
+      </div>
+    {/if}
   </div>
 
   {#snippet footer()}
@@ -71,4 +139,13 @@
   }
   .hue::-moz-range-thumb { width: 16px; height: 16px; border-radius: 50%; background: #fff; border: 3px solid var(--text); }
   .hue:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+  .icon-row { display: flex; align-items: center; gap: 12px; }
+  .icon-preview {
+    display: grid; place-items: center; flex: none;
+    width: 48px; height: 48px; border-radius: 10px;
+    background: var(--surface-2); border: 1px solid var(--border);
+    color: var(--accent);
+  }
+  .icon-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  .small-btn { height: 34px; padding: 0 12px; font-size: 13.5px; }
 </style>

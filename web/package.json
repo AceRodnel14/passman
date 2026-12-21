@@ -7,7 +7,7 @@
     "build": "vite build",
     "lint": "eslint .",
     "typecheck": "svelte-check --threshold warning",
-    "test": "node --test scripts/check-theme.mjs"
+    "test": "node --test scripts/check-theme.mjs scripts/check-app-icon.mjs"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
